@@ -13,11 +13,13 @@ public sealed class WorldRenderer
     private readonly ThemePalette _pal;
     private readonly Terrain _terrain;
 
-    public WorldRenderer(LevelDef level, Terrain terrain)
+    public WorldRenderer(LevelDef level, Terrain terrain) : this(level.Theme, terrain) { }
+
+    public WorldRenderer(Theme theme, Terrain terrain)
     {
         _terrain = terrain;
-        _pal = PaletteFor(level.Theme);
-        _background = BuildBackground(level.Theme, _pal, terrain.Width, terrain.Height);
+        _pal = PaletteFor(theme);
+        _background = BuildBackground(theme, _pal, terrain.Width, terrain.Height);
         _terrainLayer = new int[terrain.Width * terrain.Height];
     }
 
@@ -220,7 +222,8 @@ public sealed class WorldRenderer
         c.Set(x, ground - 5 + yOffset, Canvas.Hex(0xF2A541));
     }
 
-    public void Draw(Canvas c, World world, int frame, int yOffset = 0)
+    /// <summary>Sky and ground only, without doors or Sproutlings.</summary>
+    public void DrawMap(Canvas c, int frame, int yOffset = 0)
     {
         if (_terrainVersion != _terrain.Version) RebuildTerrainLayer();
         int w = _terrain.Width, h = _terrain.Height;
@@ -248,7 +251,11 @@ public sealed class WorldRenderer
                 int i = (y + yOffset) * c.Width + x;
                 px[i] = Canvas.Mix(px[i], col, 0.85);
             }
+    }
 
+    public void Draw(Canvas c, World world, int frame, int yOffset = 0)
+    {
+        DrawMap(c, frame, yOffset);
         var lvl = world.Level;
         int open = Math.Min(5, world.Tick / 5);
         Sprites.DrawEntrance(c, lvl.Entrance.X, lvl.Entrance.Y + yOffset, open);

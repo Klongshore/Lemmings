@@ -13,6 +13,9 @@ internal static unsafe class Native
     public const uint SWP_FRAMECHANGED = 0x0020;
     public const uint SWP_NOOWNERZORDER = 0x0200;
     public const int SW_SHOW = 5;
+    public const int SW_RESTORE = 9;
+    public const int VK_CONTROL = 0x11;
+    public const int VK_MENU = 0x12;
 
     public const uint WM_DESTROY = 0x0002;
     public const uint WM_SIZE = 0x0005;
@@ -24,11 +27,15 @@ internal static unsafe class Native
     public const uint WM_SETCURSOR = 0x0020;
     public const uint WM_GETMINMAXINFO = 0x0024;
     public const uint WM_KEYDOWN = 0x0100;
+    public const uint WM_CHAR = 0x0102;
     public const uint WM_SYSKEYDOWN = 0x0104;
     public const uint WM_MOUSEMOVE = 0x0200;
     public const uint WM_LBUTTONDOWN = 0x0201;
+    public const uint WM_LBUTTONUP = 0x0202;
     public const uint WM_RBUTTONDOWN = 0x0204;
+    public const uint WM_RBUTTONUP = 0x0205;
     public const uint WM_MOUSEWHEEL = 0x020A;
+    public const uint WM_CAPTURECHANGED = 0x0215;
 
     public const int HTCLIENT = 1;
     public const uint PM_REMOVE = 0x0001;
@@ -192,6 +199,16 @@ internal static unsafe class Native
 
     [DllImport("user32.dll")]
     public static extern IntPtr SetCursor(IntPtr cursor);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetCapture(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    public static extern short GetKeyState(int key);
 
     [DllImport("user32.dll")]
     public static extern IntPtr LoadCursorW(IntPtr instance, IntPtr name);

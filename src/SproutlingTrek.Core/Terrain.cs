@@ -142,4 +142,14 @@ public sealed class Terrain
     }
 
     public Material[] Snapshot() => (Material[])_cells.Clone();
+
+    /// <summary>Puts back a map taken with <see cref="Snapshot"/>.</summary>
+    public void Restore(Material[] cells)
+    {
+        if (cells.Length != _cells.Length) throw new ArgumentException("The map has the wrong size.", nameof(cells));
+        cells.CopyTo(_cells, 0);
+        Version++;
+    }
+
+    public bool SameAs(Material[] cells) => _cells.AsSpan().SequenceEqual(cells);
 }

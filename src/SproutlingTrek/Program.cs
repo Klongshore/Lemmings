@@ -47,7 +47,7 @@ internal static unsafe class Program
         var store = new FileProgressStore(Path.Combine(dataDir, "progress.txt"));
         var mixer = new Mixer();
         using var audio = new AudioOut(mixer);
-        _game = new Game(Levels.All, store, mixer);
+        _game = new Game(Levels.All, store, mixer, new FileLevelStore(dataDir));
         _canvas = new Canvas(Game.ScreenWidth, Game.ScreenHeight);
         _bmi = new BITMAPINFOHEADER
         {
@@ -241,12 +241,40 @@ internal static unsafe class Program
         _ => null,
     };
 
+    /// <summary>With Ctrl held down only the editor's shortcuts count.</summary>
+    private static GameKey? MapControlKey(int vk) => vk switch
+    {
+        0x5A => GameKey.Undo,                        // Z
+        0x59 => GameKey.Redo,                        // Y
+        0x53 => GameKey.Save,                        // S
+        _ => null,
+    };
+
+    /// <summary>While a name or tip is typed. The letters themselves come as WM_CHAR.</summary>
+    private static GameKey? MapTypingKey(int vk) => vk switch
+    {
+        0x0D or 0x09 => GameKey.Enter,
+        0x1B => GameKey.Escape,
+        0x25 => GameKey.TextLeft,
+        0x27 => GameKey.TextRight,
+        0x24 => GameKey.TextHome,
+        0x23 => GameKey.TextEnd,
+        0x2E => GameKey.TextDelete,
+        _ => null,
+    };
+
+    private static bool IsDown(int vk) => GetKeyState(vk) < 0;
+
     private static IntPtr WindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
     {
         try
         {
             switch (msg)
             {
+                case WM_CLOSE:
+                    if (_game is null || _game.RequestClose()) break;
+                    if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE); // so the question can be seen
+                    return IntPtr.Zero;
                 case WM_DESTROY:
                     PostQuitMessage(0);
                     return IntPtr.Zero;
@@ -293,9 +321,24 @@ internal static unsafe class Program
                 case WM_RBUTTONDOWN:
                 {
                     var (x, y) = ToGame(lParam);
+                    SetCapture(hWnd); // keep hearing from the mouse while it draws past the window's edge
                     _game.MouseDown(x, y, msg == WM_RBUTTONDOWN);
                     return IntPtr.Zero;
                 }
+                case WM_LBUTTONUP:
+                case WM_RBUTTONUP:
+                {
+                    var (x, y) = ToGame(lParam);
+                    _game.MouseUp(x, y);
+                    ReleaseCapture();
+                    return IntPtr.Zero;
+                }
+                case WM_CAPTURECHANGED:
+                    if (lParam != hWnd) _game?.LetGo();
+                    return IntPtr.Zero;
+                case WM_CHAR:
+                    _game.TextInput((char)(ushort)(long)wParam);
+                    return IntPtr.Zero;
                 case WM_MOUSEWHEEL:
                     _game.Wheel((short)(((long)wParam >> 16) & 0xFFFF) / 120);
                     return IntPtr.Zero;
@@ -311,9 +354,13 @@ internal static unsafe class Program
                     int vk = (int)wParam;
                     bool repeat = ((long)lParam & 0x40000000) != 0;
                     if (vk == 0x7A) { if (!repeat) ToggleFullscreen(); return IntPtr.Zero; } // F11
-                    if (vk == 0x1B && _fullscreen && !repeat && !_game.AskingToFinish) { ToggleFullscreen(); return IntPtr.Zero; }
-                    var key = MapKey(vk);
-                    if (key is { } k && (!repeat || k is GameKey.PaceUp or GameKey.PaceDown)) _game.KeyDown(k);
+                    if (vk == 0x1B && _fullscreen && !repeat && !_game.KeepsEscape) { ToggleFullscreen(); return IntPtr.Zero; }
+                    // AltGr counts as Ctrl and Alt together, and types letters on some keyboards
+                    bool control = IsDown(VK_CONTROL) && !IsDown(VK_MENU);
+                    var key = _game.IsTyping ? MapTypingKey(vk) : control ? MapControlKey(vk) : MapKey(vk);
+                    bool mayRepeat = key is GameKey.PaceUp or GameKey.PaceDown or GameKey.Undo or GameKey.Redo
+                        or GameKey.TextLeft or GameKey.TextRight or GameKey.TextDelete;
+                    if (key is { } k && (!repeat || mayRepeat)) _game.KeyDown(k);
                     return IntPtr.Zero;
                 }
             }

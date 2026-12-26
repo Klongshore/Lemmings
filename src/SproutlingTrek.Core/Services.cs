@@ -33,13 +33,21 @@ public sealed class SilentSound : ISoundOut
     public bool MusicOn { get; set; }
 }
 
-/// <summary>What the player has unlocked and their best result per level.</summary>
+/// <summary>
+/// What the player has unlocked and their best result per level. The built-in treks go by their fixed number,
+/// so adding or removing levels never moves a result to another one, and files from older versions still fit.
+/// </summary>
 public sealed class Progress
 {
     public int Unlocked { get; set; } = 1;
+    /// <summary>Best results on the original built-in treks, by trek number counted from 0.</summary>
     public Dictionary<int, int> BestPercent { get; } = new();
+    /// <summary>Best results on the player's own levels and changed treks, by level id.</summary>
+    public Dictionary<string, int> OwnBest { get; } = new(StringComparer.OrdinalIgnoreCase);
     public bool SoundOn { get; set; } = true;
     public bool MusicOn { get; set; } = true;
+
+    private const string OwnPrefix = "own.";
 
     public string Serialize()
     {
@@ -49,6 +57,8 @@ public sealed class Progress
         sb.AppendLine("music=" + (MusicOn ? 1 : 0));
         foreach (var kv in BestPercent.OrderBy(k => k.Key))
             sb.AppendLine($"best{kv.Key}={kv.Value}");
+        foreach (var kv in OwnBest.OrderBy(k => k.Key, StringComparer.Ordinal))
+            sb.AppendLine($"{OwnPrefix}{kv.Key}={kv.Value}");
         return sb.ToString();
     }
 
@@ -58,12 +68,15 @@ public sealed class Progress
         if (string.IsNullOrWhiteSpace(text)) return p;
         foreach (var line in text.Split('\n'))
         {
-            var parts = line.Trim().Split('=', 2);
-            if (parts.Length != 2 || !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int v)) continue;
-            var key = parts[0];
+            var trimmed = line.Trim();
+            int equals = trimmed.LastIndexOf('='); // a level id may hold one too
+            if (equals < 0 || !int.TryParse(trimmed.AsSpan(equals + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v)) continue;
+            var key = trimmed[..equals];
             if (key == "unlocked") p.Unlocked = Math.Max(1, v);
             else if (key == "sound") p.SoundOn = v != 0;
             else if (key == "music") p.MusicOn = v != 0;
+            else if (key.StartsWith(OwnPrefix, StringComparison.Ordinal) && key.Length > OwnPrefix.Length)
+                p.OwnBest[key[OwnPrefix.Length..]] = Math.Clamp(v, 0, 100);
             else if (key.StartsWith("best", StringComparison.Ordinal) &&
                      int.TryParse(key.AsSpan(4), NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx))
                 p.BestPercent[idx] = Math.Clamp(v, 0, 100);

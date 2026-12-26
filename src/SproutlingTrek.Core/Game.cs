@@ -10,6 +10,13 @@ public enum Screen
     Intro,
     Playing,
     Results,
+    /// <summary>The list for adding, changing and removing levels.</summary>
+    Workshop,
+    /// <summary>Drawing a level's map.</summary>
+    Editor,
+    /// <summary>A level's name, numbers and jobs.</summary>
+    Setup,
+    EditorHelp,
 }
 
 public enum GameKey
@@ -28,13 +35,16 @@ public enum GameKey
     Skill1, Skill2, Skill3, Skill4, Skill5, Skill6, Skill7, Skill8, Skill9,
     NextSkill,
     PrevSkill,
+    Undo, Redo, Save,
+    // while typing a level's name or tip
+    TextLeft, TextRight, TextHome, TextEnd, TextDelete,
 }
 
 /// <summary>
 /// The whole game: menus, a running level, the bottom panel and input. Draws into a 480x270 canvas.
 /// The host only has to call <see cref="Advance"/>, <see cref="Render"/> and the input methods.
 /// </summary>
-public sealed class Game : IGameEvents
+public sealed partial class Game : IGameEvents
 {
     public const int ScreenWidth = 480;
     public const int ScreenHeight = 270;
@@ -43,7 +53,7 @@ public sealed class Game : IGameEvents
     private const int ButtonHeight = 36;
     private const int FastFactor = 3;
 
-    private readonly IReadOnlyList<LevelDef> _levels;
+    private readonly LevelBook _book;
     private readonly IProgressStore _store;
     private readonly ISoundOut _sound;
     private readonly Progress _progress;
@@ -55,15 +65,16 @@ public sealed class Game : IGameEvents
     private int _mouseX = -1, _mouseY = -1;
     private bool _enoughHomeShown;
     private int _levelIndex;
+    private int _page;
     private string _toast = "";
     private int _toastUntilFrame;
     private bool _resultsWon;
     private int _resultsPercent;
 
-    public Game(IReadOnlyList<LevelDef> levels, IProgressStore store, ISoundOut sound)
+    public Game(IReadOnlyList<LevelDef> levels, IProgressStore store, ISoundOut sound, ILevelStore? levelStore = null)
     {
         if (levels.Count == 0) throw new ArgumentException("At least one level is needed.", nameof(levels));
-        _levels = levels;
+        _book = new LevelBook(levels, levelStore ?? new MemoryLevelStore());
         _store = store;
         _sound = sound;
         _progress = store.Load();
@@ -76,6 +87,8 @@ public sealed class Game : IGameEvents
 
     public Screen Screen { get; private set; } = Screen.Title;
     public World? World => _world;
+    public LevelBook Book => _book;
+    /// <summary>Place of the current level among the playable ones.</summary>
     public int LevelIndex => _levelIndex;
     public Skill SelectedSkill { get; private set; } = Skill.Glide;
     public bool Paused { get; private set; }
@@ -91,10 +104,37 @@ public sealed class Game : IGameEvents
 
     // ---- Flow ------------------------------------------------------------------------
 
+    /// <summary>The level being played. Null during a test play from the editor.</summary>
+    private LevelEntry? Current => _testing ? null : _book.Playable[_levelIndex];
+
+    /// <summary>
+    /// The player's own levels are always open. The treks open one after the other, and one that
+    /// was removed or isn't finished doesn't hold up the next.
+    /// </summary>
+    public bool IsOpen(LevelEntry entry) => entry.Trek is not { } n || n < _progress.Unlocked ||
+        !_book.Playable.Any(e => e.Trek is { } m && m >= _progress.Unlocked - 1 && m < n);
+
+    /// <summary>The best result on a level, or null. An original trek and the player's version of it count apart.</summary>
+    public int? Best(LevelEntry entry)
+    {
+        int best;
+        return (entry is { Trek: { } n, IsChanged: false }
+            ? _progress.BestPercent.TryGetValue(n, out best)
+            : _progress.OwnBest.TryGetValue(entry.Id, out best)) ? best : null;
+    }
+
     public void StartLevel(int index)
     {
-        _levelIndex = Math.Clamp(index, 0, _levels.Count - 1);
-        _world = new World(_levels[_levelIndex], this);
+        if (_book.Playable.Count == 0) return;
+        _testing = false;
+        _levelIndex = Math.Clamp(index, 0, _book.Playable.Count - 1);
+        Begin(_book.Playable[_levelIndex].Def!);
+        Screen = Screen.Intro;
+    }
+
+    private void Begin(LevelDef level)
+    {
+        _world = new World(level, this);
         _renderer = new WorldRenderer(_world.Level, _world.Terrain);
         _tickAccumulator = 0;
         Paused = false;
@@ -103,7 +143,6 @@ public sealed class Game : IGameEvents
         _enoughHomeShown = false;
         _toastUntilFrame = 0;
         SelectedSkill = Skills.All.FirstOrDefault(s => _world.SkillsLeft(s) > 0, Skill.Glide);
-        Screen = Screen.Intro;
     }
 
     private void BeginPlay()
@@ -119,10 +158,12 @@ public sealed class Game : IGameEvents
         _toastUntilFrame = 0;
         _resultsWon = w.Won;
         _resultsPercent = (int)Math.Floor(w.SavedCount * 100.0 / w.Level.Count);
-        if (_resultsWon)
+        if (_resultsWon && Current is { } level)
         {
-            _progress.Unlocked = Math.Max(_progress.Unlocked, Math.Min(_levels.Count, _levelIndex + 2));
-            _progress.BestPercent[_levelIndex] = Math.Max(_progress.BestPercent.GetValueOrDefault(_levelIndex), _resultsPercent);
+            int best = Math.Max(Best(level) ?? 0, _resultsPercent);
+            if (level is { Trek: { } n, IsChanged: false }) _progress.BestPercent[n] = best;
+            else _progress.OwnBest[level.Id] = best;
+            if (level.Trek is { } trek) _progress.Unlocked = Math.Max(_progress.Unlocked, Math.Min(_book.BuiltInCount, trek + 2));
             _store.Save(_progress);
         }
         Screen = Screen.Results;
@@ -133,6 +174,7 @@ public sealed class Game : IGameEvents
     {
         seconds = Math.Clamp(seconds, 0, 0.25);
         _clock += seconds;
+        HoldStepper(seconds);
         if (Screen != Screen.Playing || _world is null || Paused || AskingToFinish) return;
         _tickAccumulator += seconds * World.TicksPerSecond * (Fast ? FastFactor : 1);
         while (_tickAccumulator >= 1)
@@ -180,16 +222,36 @@ public sealed class Game : IGameEvents
     {
         _mouseX = x;
         _mouseY = y;
+        if (Screen == Screen.Editor) _editor!.Drag(x, y);
+    }
+
+    public void MouseUp(int x, int y)
+    {
+        MouseMove(x, y);
+        LetGo();
+    }
+
+    /// <summary>The mouse button is up, or the window lost track of it.</summary>
+    public void LetGo()
+    {
+        _editor?.Release();
+        _held = null;
     }
 
     public void MouseDown(int x, int y, bool right)
     {
         MouseMove(x, y);
+        if (_dialog is not null)
+        {
+            ClickDialog(x, y);
+            return;
+        }
         switch (Screen)
         {
             case Screen.Title:
                 if (right) return;
                 if (HitButton(TitleHelpButton, x, y)) { Screen = Screen.Help; _sound.Play(SoundId.Click); }
+                else if (HitButton(TitleEditButton, x, y)) { _sound.Play(SoundId.Click); OpenWorkshop(); }
                 else if (HitButton(TitleQuitButton, x, y)) WantsQuit = true;
                 else { Screen = Screen.LevelSelect; _sound.Play(SoundId.Click); }
                 break;
@@ -200,10 +262,12 @@ public sealed class Game : IGameEvents
             case Screen.LevelSelect:
                 if (right) { Screen = Screen.Title; return; }
                 if (HitButton(BackButton, x, y)) { Screen = Screen.Title; _sound.Play(SoundId.Click); return; }
-                for (int i = 0; i < _levels.Count; i++)
+                if (HitButton(EditLevelsButton, x, y)) { _sound.Play(SoundId.Click); OpenWorkshop(); return; }
+                if (ClickPages(SelectPages, _book.Playable.Count, x, y)) return;
+                foreach (int i in OnPage(_book.Playable.Count))
                 {
-                    if (!HitButton(LevelCard(i), x, y)) continue;
-                    if (i < _progress.Unlocked)
+                    if (!HitButton(LevelCard(i % CardsPerPage), x, y)) continue;
+                    if (IsOpen(_book.Playable[i]))
                     {
                         _sound.Play(SoundId.Click);
                         StartLevel(i);
@@ -228,21 +292,56 @@ public sealed class Game : IGameEvents
                 else ClickPlayfield(x, y);
                 break;
             case Screen.Results:
-                if (HitButton(ResultsRetryButton, x, y)) { _sound.Play(SoundId.Click); StartLevel(_levelIndex); }
+                if (HitButton(ResultsRetryButton, x, y)) { _sound.Play(SoundId.Click); Retry(); }
                 else if (HitButton(ResultsNextButton, x, y) && CanGoNext) { _sound.Play(SoundId.Click); StartLevel(_levelIndex + 1); }
-                else if (HitButton(ResultsMenuButton, x, y)) { _sound.Play(SoundId.Click); Screen = Screen.LevelSelect; }
+                else if (HitButton(ResultsMenuButton, x, y)) { _sound.Play(SoundId.Click); LeaveLevel(); }
+                break;
+            case Screen.Workshop: ClickWorkshop(x, y, right); break;
+            case Screen.Editor: ClickEditor(x, y, right); break;
+            case Screen.Setup: ClickSetup(x, y, right); break;
+            case Screen.EditorHelp:
+                Screen = Screen.Editor;
+                _sound.Play(SoundId.Click);
                 break;
         }
     }
 
+    /// <summary>From the results: a trek shows its introduction again, a test play starts straight away.</summary>
+    private void Retry()
+    {
+        if (_testing) StartTest();
+        else StartLevel(_levelIndex);
+    }
+
+    /// <summary>Back to where the level was started from.</summary>
+    private void LeaveLevel()
+    {
+        Screen = _testing ? Screen.Editor : Screen.LevelSelect;
+        _testing = false;
+    }
+
     public void Wheel(int notches)
     {
+        if (_dialog is not null) return;
+        if (Screen == Screen.Editor) _editor!.ChangeSize(Math.Sign(notches));
+        if (Screen == Screen.Setup) WheelSetup(Math.Sign(notches));
+        if (Screen is Screen.LevelSelect or Screen.Workshop) TurnPage(-Math.Sign(notches));
         if (Screen != Screen.Playing) return;
         for (int i = 0; i < Math.Abs(notches); i++) KeyDown(notches > 0 ? GameKey.PrevSkill : GameKey.NextSkill);
     }
 
     public void KeyDown(GameKey key)
     {
+        if (_dialog is not null)
+        {
+            KeyInDialog(key);
+            return;
+        }
+        if (IsTyping)
+        {
+            KeyWhileTyping(key);
+            return;
+        }
         if (key == GameKey.ToggleSound)
         {
             _sound.SoundOn = _progress.SoundOn = !_progress.SoundOn;
@@ -270,7 +369,7 @@ public sealed class Game : IGameEvents
                 break;
             case Screen.LevelSelect:
                 if (key == GameKey.Escape) Screen = Screen.Title;
-                else if (key == GameKey.Enter) StartLevel(_progress.Unlocked - 1);
+                else if (key == GameKey.Enter) StartLevel(NewestOpenTrek());
                 break;
             case Screen.Intro:
                 if (key == GameKey.Escape) Screen = Screen.LevelSelect;
@@ -282,13 +381,30 @@ public sealed class Game : IGameEvents
             case Screen.Results:
                 if (key == GameKey.Enter)
                 {
-                    if (_resultsWon && CanGoNext) StartLevel(_levelIndex + 1);
-                    else StartLevel(_levelIndex);
+                    if (_testing && _resultsWon) LeaveLevel();
+                    else if (_resultsWon && CanGoNext) StartLevel(_levelIndex + 1);
+                    else Retry();
                 }
-                else if (key == GameKey.Restart) StartLevel(_levelIndex);
-                else if (key == GameKey.Escape) Screen = Screen.LevelSelect;
+                else if (key == GameKey.Restart) Retry();
+                else if (key == GameKey.Escape) LeaveLevel();
+                break;
+            case Screen.Workshop: KeyInWorkshop(key); break;
+            case Screen.Editor: KeyInEditor(key); break;
+            case Screen.Setup:
+                if (key is GameKey.Escape or GameKey.Enter) Screen = Screen.Editor;
+                break;
+            case Screen.EditorHelp:
+                Screen = Screen.Editor;
                 break;
         }
+    }
+
+    private int NewestOpenTrek()
+    {
+        int newest = 0;
+        for (int i = 0; i < _book.Playable.Count; i++)
+            if (_book.Playable[i] is { IsOwn: false } e && IsOpen(e)) newest = i;
+        return newest;
     }
 
     private void HandlePlayKey(GameKey key)
@@ -302,12 +418,15 @@ public sealed class Game : IGameEvents
         }
         switch (key)
         {
-            case GameKey.Escape: Screen = Screen.LevelSelect; break;
+            case GameKey.Escape: LeaveLevel(); break;
             case GameKey.Pause: TogglePause(); break;
             case GameKey.Fast: Fast = !Fast; _sound.Play(SoundId.Click); break;
             case GameKey.PaceUp: w.ChangePace(+5); break;
             case GameKey.PaceDown: w.ChangePace(-5); break;
-            case GameKey.Restart: StartLevel(_levelIndex); BeginPlay(); break;
+            case GameKey.Restart:
+                Retry();
+                if (Screen == Screen.Intro) BeginPlay();
+                break;
             case GameKey.End: AskToFinish(); break;
             case >= GameKey.Skill1 and <= GameKey.Skill9:
                 SelectSkill((Skill)(key - GameKey.Skill1));
@@ -324,6 +443,7 @@ public sealed class Game : IGameEvents
     /// <summary>Called when the window loses focus.</summary>
     public void PauseIfPlaying()
     {
+        LetGo();
         if (Screen == Screen.Playing) Paused = true;
     }
 
@@ -424,18 +544,61 @@ public sealed class Game : IGameEvents
 
     private static bool HitButton(Box b, int x, int y) => x >= b.X && x < b.X + b.W && y >= b.Y && y < b.Y + b.H;
 
-    private static readonly Box TitleHelpButton = new(140, 214, 90, 18);
-    private static readonly Box TitleQuitButton = new(250, 214, 90, 18);
+    private static readonly Box TitleHelpButton = new(95, 214, 90, 18);
+    private static readonly Box TitleEditButton = new(195, 214, 90, 18);
+    private static readonly Box TitleQuitButton = new(295, 214, 90, 18);
     private static readonly Box BackButton = new(10, 246, 70, 18);
+    private static readonly Box EditLevelsButton = new(380, 246, 90, 18);
     private static readonly Box ResultsRetryButton = new(70, 200, 100, 20);
     private static readonly Box ResultsNextButton = new(190, 200, 100, 20);
     private static readonly Box ResultsMenuButton = new(310, 200, 100, 20);
     private static readonly Box FinishYesButton = new(116, 126, 110, 20);
     private static readonly Box FinishNoButton = new(254, 126, 110, 20);
 
-    private bool CanGoNext => _levelIndex + 1 < _levels.Count && _levelIndex + 1 < _progress.Unlocked;
+    private bool CanGoNext => !_testing && _levelIndex + 1 < _book.Playable.Count && IsOpen(_book.Playable[_levelIndex + 1]);
 
-    private Box LevelCard(int i)
+    // ---- Pages of level cards -----------------------------------------------------------
+
+    private const int CardsPerPage = 16;
+
+    /// <summary>Where the page arrows stand: the left one, the right one, and the page number between them.</summary>
+    private readonly record struct PageArrows(Box Back, Box Forward);
+
+    private static readonly PageArrows SelectPages = new(new Box(192, 246, 24, 18), new Box(264, 246, 24, 18));
+
+    private int CardCount => Screen == Screen.Workshop ? _book.All.Count : _book.Playable.Count;
+
+    private static int PageCount(int cards) => Math.Max(1, (cards + CardsPerPage - 1) / CardsPerPage);
+
+    private void TurnPage(int delta) => _page = Math.Clamp(_page + delta, 0, PageCount(CardCount) - 1);
+
+    /// <summary>The places in the list that show on this page.</summary>
+    private IEnumerable<int> OnPage(int cards)
+    {
+        int first = Math.Min(_page, PageCount(cards) - 1) * CardsPerPage;
+        return Enumerable.Range(first, Math.Min(CardsPerPage, cards - first));
+    }
+
+    private bool ClickPages(PageArrows a, int cards, int x, int y)
+    {
+        if (PageCount(cards) == 1) return false;
+        int step = HitButton(a.Back, x, y) ? -1 : HitButton(a.Forward, x, y) ? 1 : 0;
+        if (step == 0) return false;
+        TurnPage(step);
+        _sound.Play(SoundId.Click);
+        return true;
+    }
+
+    private void DrawPages(Canvas c, PageArrows a, int cards)
+    {
+        int pages = PageCount(cards), page = Math.Min(_page, pages - 1);
+        if (pages == 1) return;
+        DrawButton(c, a.Back, "<", page > 0);
+        DrawButton(c, a.Forward, ">", page < pages - 1);
+        PixelFont.DrawCentered(c, (a.Back.X + a.Back.W + a.Forward.X) / 2, a.Back.Y + 6, $"{page + 1}/{pages}", Ink, 1, ShadowInk);
+    }
+
+    private static Box LevelCard(int i)
     {
         int cols = 4;
         int cw = 108, ch = 44, gap = 8, rowGap = 5;
@@ -468,11 +631,16 @@ public sealed class Game : IGameEvents
             case Screen.Intro: DrawIntro(c); break;
             case Screen.Playing: DrawPlaying(c); break;
             case Screen.Results: DrawResults(c); break;
+            case Screen.Workshop: DrawWorkshop(c); break;
+            case Screen.Editor: DrawEditor(c); break;
+            case Screen.Setup: DrawSetup(c); break;
+            case Screen.EditorHelp: DrawEditorHelp(c); break;
         }
+        if (_dialog is not null) DrawDialog(c, _dialog);
         if (Frame < _toastUntilFrame && _toast.Length > 0)
         {
             int tw = PixelFont.Measure(_toast) + 10;
-            int ty = Screen == Screen.Playing ? 8 : ScreenHeight - 18;
+            int ty = Screen is Screen.Playing or Screen.Editor ? 8 : Screen == Screen.Workshop ? 30 : ScreenHeight - 18;
             c.BlendRect((ScreenWidth - tw) / 2, ty - 3, tw, 13, ShadowInk, 0.75);
             PixelFont.DrawCentered(c, ScreenWidth / 2, ty, _toast, Warm);
         }
@@ -518,6 +686,7 @@ public sealed class Game : IGameEvents
         if ((f / 20) % 2 == 0)
             PixelFont.DrawCentered(c, ScreenWidth / 2, 178, "CLICK OR PRESS ENTER TO PLAY", Warm, 1, ShadowInk);
         DrawButton(c, TitleHelpButton, "HOW TO PLAY");
+        DrawButton(c, TitleEditButton, "EDIT LEVELS");
         DrawButton(c, TitleQuitButton, "QUIT");
     }
 
@@ -541,8 +710,8 @@ public sealed class Game : IGameEvents
             "LANTERN DOOR BEFORE TIME RUNS OUT.",
             "PICK A JOB (1 TO 9), THEN CLICK A SPROUTLING TO GIVE IT.",
         };
-        for (int i = 0; i < lines.Length; i++) PixelFont.Draw(c, 30, 40 + i * 10, lines[i], Ink);
-        int y = 86;
+        for (int i = 0; i < lines.Length; i++) PixelFont.Draw(c, 30, 37 + i * 10, lines[i], Ink);
+        int y = 82;
         foreach (var s in Skills.OnBar)
         {
             Sprites.DrawIcon(c, 30, y - 3, s, false);
@@ -552,37 +721,45 @@ public sealed class Game : IGameEvents
         }
         PixelFont.Draw(c, 30, y, "SPACE/RIGHT CLICK PAUSE   F FAST   +/- PACE   R RESTART", InkDim);
         PixelFont.Draw(c, 30, y + 10, "N FINISH EARLY   S SOUND   M MUSIC   F11 FULL SCREEN", InkDim);
-        PixelFont.DrawCentered(c, ScreenWidth / 2, ScreenHeight - 22, "CLICK TO GO BACK", Accent);
+        PixelFont.Draw(c, 30, y + 20, "MAKE YOUR OWN: EDIT LEVELS ON THE TITLE SCREEN", InkDim);
+        PixelFont.DrawCentered(c, ScreenWidth / 2, ScreenHeight - 20, "CLICK TO GO BACK", Accent);
     }
 
     private void DrawLevelSelect(Canvas c)
     {
         DrawMenuBackdrop(c, Theme.Frost);
         PixelFont.DrawCentered(c, ScreenWidth / 2, 14, "CHOOSE A TREK", Ink, 2, ShadowInk);
-        for (int i = 0; i < _levels.Count; i++)
+        var levels = _book.Playable;
+        foreach (int i in OnPage(levels.Count))
         {
-            var b = LevelCard(i);
-            bool open = i < _progress.Unlocked;
-            bool hover = open && HitButton(b, _mouseX, _mouseY);
-            c.BlendRect(b.X, b.Y, b.W, b.H, ShadowInk, hover ? 0.9 : 0.72);
-            c.Rect(b.X, b.Y, b.W, b.H, hover ? Accent : PanelEdge);
-            PixelFont.Draw(c, b.X + 5, b.Y + 5, (i + 1).ToString(), open ? Warm : InkDim, 2);
-            if (open)
-            {
-                var name = PixelFont.Wrap(_levels[i].Name, b.W - 36);
-                for (int l = 0; l < Math.Min(2, name.Count); l++)
-                    PixelFont.Draw(c, b.X + (i < 9 ? 26 : 32), b.Y + 6 + l * 9, name[l], Ink);
-                if (_progress.BestPercent.TryGetValue(i, out int best))
-                    PixelFont.Draw(c, b.X + 5, b.Y + b.H - 11, "BEST " + best + "%", Accent);
-                else
-                    PixelFont.Draw(c, b.X + 5, b.Y + b.H - 11, "NEW", InkDim);
-            }
-            else
-            {
-                PixelFont.Draw(c, b.X + (i < 9 ? 26 : 32), b.Y + 6, "LOCKED", InkDim);
-            }
+            bool open = IsOpen(levels[i]);
+            string status = !open ? "" : Best(levels[i]) is { } best ? "BEST " + best + "%" : "NEW";
+            DrawLevelCard(c, i, levels[i], open, false, status, Best(levels[i]) is null ? InkDim : Accent);
         }
+        if (levels.Count == 0)
+            PixelFont.DrawCentered(c, ScreenWidth / 2, 120, "NO LEVELS HERE. EDIT LEVELS LETS YOU ADD ONE OR BRING TREKS BACK.", Ink, 1, ShadowInk);
         DrawButton(c, BackButton, "BACK");
+        DrawButton(c, EditLevelsButton, "EDIT LEVELS");
+        DrawPages(c, SelectPages, levels.Count);
+    }
+
+    /// <summary>The number of a trek, or M and a number for the player's own levels.</summary>
+    private string Label(LevelEntry e) => e.Trek is { } n ? (n + 1).ToString() : "M" + (_book.All.Where(o => o.IsOwn).ToList().IndexOf(e) + 1);
+
+    private void DrawLevelCard(Canvas c, int i, LevelEntry e, bool open, bool selected, string status, int statusColor)
+    {
+        var b = LevelCard(i % CardsPerPage);
+        bool hover = open && _dialog is null && HitButton(b, _mouseX, _mouseY);
+        c.BlendRect(b.X, b.Y, b.W, b.H, ShadowInk, hover || selected ? 0.9 : 0.72);
+        c.Rect(b.X, b.Y, b.W, b.H, selected ? Warm : hover ? Accent : PanelEdge);
+        var label = Label(e);
+        PixelFont.Draw(c, b.X + 5, b.Y + 5, label, open ? Warm : InkDim, 2);
+        int nameX = b.X + 8 + 12 * label.Length, letters = (b.X + b.W - 2 - nameX) / PixelFont.Advance;
+        if (label.Length == 1) { nameX += 6; letters--; }
+        var name = open ? PixelFont.Wrap(e.Name, letters * PixelFont.Advance) : new List<string> { "LOCKED" };
+        for (int l = 0; l < Math.Min(2, name.Count); l++)
+            PixelFont.Draw(c, nameX, b.Y + 6 + l * 9, name[l].Length > letters ? name[l][..letters] : name[l], open ? Ink : InkDim);
+        PixelFont.Draw(c, b.X + 5, b.Y + b.H - 11, status, statusColor);
     }
 
     private void DrawIntro(Canvas c)
@@ -593,7 +770,7 @@ public sealed class Game : IGameEvents
         c.BlendRect(40, 24, ScreenWidth - 80, 172, ShadowInk, 0.82);
         c.Rect(40, 24, ScreenWidth - 80, 172, PanelEdge);
         var lvl = w.Level;
-        PixelFont.DrawCentered(c, ScreenWidth / 2, 32, "TREK " + (_levelIndex + 1), InkDim);
+        PixelFont.DrawCentered(c, ScreenWidth / 2, 32, Current is { IsOwn: true } own ? "YOUR LEVEL " + Label(own) : "TREK " + Label(Current!), InkDim);
         PixelFont.DrawCentered(c, ScreenWidth / 2, 44, lvl.Name, Accent, 2);
         int y = 70;
         PixelFont.DrawCentered(c, ScreenWidth / 2, y, $"{lvl.Count} SPROUTLINGS   BRING HOME {lvl.Needed} ({lvl.NeededPercent}%)", Ink);
@@ -775,9 +952,7 @@ public sealed class Game : IGameEvents
         PixelFont.DrawCentered(c, ScreenWidth / 2, 44, _resultsWon ? "WELL DONE!" : "NOT QUITE...", _resultsWon ? Accent : Bad, 3, Canvas.Hex(0x000000));
         PixelFont.DrawCentered(c, ScreenWidth / 2, 84, $"YOU BROUGHT HOME {w.SavedCount} OF {w.Level.Count} ({_resultsPercent}%)", Ink);
         PixelFont.DrawCentered(c, ScreenWidth / 2, 96, $"YOU NEEDED {w.Level.Needed} ({w.Level.NeededPercent}%)", InkDim);
-        string verdict = _resultsWon
-            ? (w.SavedCount == w.Level.Count ? "EVERY SINGLE ONE MADE IT. PERFECT TREK!" : _levelIndex + 1 >= _levels.Count ? "THAT WAS THE LAST TREK. THE SPROUTLINGS THANK YOU!" : w.EndedEarly ? "YOU FINISHED EARLY WITH ENOUGH HOME. THE NEXT TREK IS OPEN." : "THE NEXT TREK IS NOW OPEN.")
-            : w.EndedEarly ? "YOU ENDED THE TREK EARLY. HAVE ANOTHER GO!" : "SO CLOSE. HAVE ANOTHER GO!";
+        string verdict = Verdict(w);
         int y = 120;
         foreach (var line in PixelFont.Wrap(verdict, ScreenWidth - 110))
         {
@@ -787,15 +962,27 @@ public sealed class Game : IGameEvents
         for (int i = 0; i < Math.Min(w.SavedCount, 40); i++)
             Sprites.DrawBig(c, ScreenWidth / 2 - Math.Min(w.SavedCount, 40) * 4 + i * 8, 160, Frame / 4 + i, 1, false);
         DrawButton(c, ResultsRetryButton, "TRY AGAIN");
-        DrawButton(c, ResultsNextButton, "NEXT TREK", CanGoNext);
-        DrawButton(c, ResultsMenuButton, "ALL TREKS");
+        if (!_testing) DrawButton(c, ResultsNextButton, "NEXT LEVEL", CanGoNext);
+        DrawButton(c, ResultsMenuButton, _testing ? "BACK TO EDITOR" : "ALL LEVELS");
+    }
+
+    private string Verdict(World w)
+    {
+        if (!_resultsWon)
+            return _testing ? "THAT WAS A TEST PLAY. NOTHING IS LOST."
+                : w.EndedEarly ? "YOU ENDED THE TREK EARLY. HAVE ANOTHER GO!" : "SO CLOSE. HAVE ANOTHER GO!";
+        if (_testing) return "YOUR LEVEL CAN BE WON. SAVE IT IN THE EDITOR TO KEEP IT.";
+        if (w.SavedCount == w.Level.Count) return "EVERY SINGLE ONE MADE IT. PERFECT TREK!";
+        if (Current is not { Trek: { } n }) return "THEY FOUND THEIR WAY THROUGH YOUR LEVEL!";
+        if (!_book.Playable.Any(e => e.Trek > n)) return "THAT WAS THE LAST TREK. THE SPROUTLINGS THANK YOU!";
+        return w.EndedEarly ? "YOU FINISHED EARLY WITH ENOUGH HOME. THE NEXT TREK IS OPEN." : "THE NEXT TREK IS NOW OPEN.";
     }
 
     private void DrawCursor(Canvas c)
     {
         if (_mouseX < 0 || _mouseY < 0) return;
         int x = _mouseX, y = _mouseY;
-        if (Screen == Screen.Playing && y < PanelTop)
+        if (Screen is Screen.Playing or Screen.Editor && y < PanelTop && _dialog is null)
         {
             int col = Ink;
             for (int i = 3; i <= 6; i++)

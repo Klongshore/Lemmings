@@ -64,6 +64,9 @@ public static class PixelFont
         ['#'] = new[] { ".#.#.", ".#.#.", "#####", ".#.#.", "#####", ".#.#.", ".#.#." },
     };
 
+    /// <summary>Can this character be drawn (in upper case)?</summary>
+    public static bool Has(char c) => Glyphs.ContainsKey(char.ToUpperInvariant(c));
+
     public static int Measure(string text, int scale = 1) =>
         text.Length == 0 ? 0 : (text.Length * Advance - 1) * scale;
 
